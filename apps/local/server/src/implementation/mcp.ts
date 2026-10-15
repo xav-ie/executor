@@ -23,12 +23,14 @@ import { LocalMcpAuthUnavailable, LocalMcpUnauthorized, type LocalMcpOAuth } fro
 import {
   CurrentMcpExecution,
   makeMcp,
+  McpUsage,
   refusedMcpRequest,
   type McpBackend,
   type McpLimits,
 } from "@executor-js/mcp";
 import { recordCallDetails, type ToolCallCaller } from "@executor-js/sdk/tool-call-log";
 import type { LocalToolCallLog } from "./tool-call-log.ts";
+import { localUsageLog } from "./usage-log.ts";
 
 type NativeAppsOf = NonNullable<McpBackend<Error>["nativeApps"]>;
 import { annotateSkillRead, executorIntro } from "@executor-js/app-templates/executor";
@@ -378,6 +380,7 @@ export const localMcp = (
       limits,
       annotateSkillRead,
     });
+    const usage = yield* localUsageLog;
     const authorized = (
       authorization: string | undefined,
       headers: Headers,
@@ -437,6 +440,13 @@ export const localMcp = (
         Effect.provideService(
           RequestToolMode,
           grant.target.kind === "mcp" ? grantToolMode(grant.target) : undefined,
+        ),
+        Effect.provideService(
+          McpUsage,
+          usage?.({
+            sessionId: request.headers["mcp-session-id"],
+            executionId: crypto.randomUUID(),
+          }),
         ),
       );
     }).pipe(Effect.catchTags(refusals));

@@ -11,6 +11,7 @@ export { skills } from "./implementation/skills.ts";
 export { eventsHandler } from "./implementation/events.ts";
 export { makeExecutions, runningPrograms } from "./implementation/executions.ts";
 export { failureReference, refusedMcpRequest } from "./implementation/diagnostics.ts";
+export { McpUsage, type McpUsageEvent } from "./implementation/usage.ts";
 
 export * from "./contracts/browser.ts";
 export * from "./contracts/browser-tools.ts";

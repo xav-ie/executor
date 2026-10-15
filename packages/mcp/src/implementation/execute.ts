@@ -30,7 +30,7 @@ import {
   type ToolSearchScope,
   type ToolSearchTarget,
 } from "@executor-js/sdk/core";
-import { Clock, Deferred, Duration, Effect, Option, Schema, Semaphore } from "effect";
+import { Clock, Deferred, Duration, Effect, Exit, Option, Schema, Semaphore } from "effect";
 import {
   diagnostic,
   diagnosticSummary,
@@ -43,6 +43,7 @@ import {
 import { nearest } from "./suggestions.ts";
 import { truncateWholeCharacters as cut } from "./truncate.ts";
 import { withOperationSpan } from "./telemetry.ts";
+import { recordUsage, usageErrorCode, usageResults, type McpUsageEvent } from "./usage.ts";
 import type { McpAppAccounts } from "../contracts/targets.ts";
 import {
   ExpectedAppSlug,
@@ -668,6 +669,28 @@ const fill = <A, B, E>(
     return items;
   });
 
+/** A search as the usage log records it, with the canonical paths of its first results. */
+const searchUsage =
+  (input: {
+    readonly query?: string | undefined;
+    readonly namespace?: string | undefined;
+    readonly limit?: number | undefined;
+    readonly offset?: number | undefined;
+  }) =>
+  <E>(
+    exit: Exit.Exit<{ readonly items: ReadonlyArray<{ readonly path: string }> }, E>,
+  ): McpUsageEvent => ({
+    type: "search",
+    query: input.query ?? "",
+    namespace: input.namespace,
+    limit: input.limit,
+    offset: input.offset,
+    ok: Exit.isSuccess(exit),
+    results: Exit.isSuccess(exit)
+      ? exit.value.items.slice(0, usageResults).map((item) => ({ path: canonical(item.path) }))
+      : [],
+  });
+
 const searchPage = <E extends Error>(
   searchable: Searchable<E>,
   lost: Lost,
@@ -736,7 +759,7 @@ const searchPage = <E extends Error>(
       remaining,
       next: remaining > 0 ? { ...input, offset: offset + page.length } : null,
     };
-  });
+  }).pipe(recordUsage(searchUsage(input)));
 
 const globalSearchPage = <E extends Error>(
   searchable: Searchable<E>,
@@ -769,7 +792,7 @@ const globalSearchPage = <E extends Error>(
     );
     const remaining = ranked.remaining + ranked.items.length - items.length;
     return { items, remaining, next: remaining > 0 ? { offset: offset + items.length } : null };
-  });
+  }).pipe(recordUsage(searchUsage(input)));
 
 const describeTools = <E>(
   described: Described<E>,
@@ -818,7 +841,13 @@ const describeTools = <E>(
         namespaces.set(space.path, space);
     }
     return { items, namespaces: [...namespaces.values()], missing };
-  });
+  }).pipe(
+    recordUsage((exit) => ({
+      type: "describe",
+      paths: paths.map(canonical),
+      ok: Exit.isSuccess(exit),
+    })),
+  );
 
 export type Reach = {
   readonly apps: ReadonlySet<string>;
@@ -1181,6 +1210,16 @@ function catalog(
                 if (result.toolError === true) yield* toolReportedError(progress);
                 return result.value;
               }).pipe(
+                recordUsage((exit, durationMs) => {
+                  const errorCode = usageErrorCode(exit);
+                  return {
+                    type: "call",
+                    path: entry.path,
+                    ok: errorCode === undefined,
+                    durationMs,
+                    ...(errorCode === undefined ? {} : { errorCode }),
+                  };
+                }),
                 Effect.mapError((error) => {
                   const reference = recorded.reference();
                   return toolError(
