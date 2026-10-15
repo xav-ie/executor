@@ -74,6 +74,7 @@ are resolved from the process working directory. `bun run with:local …` loads
 | `EXECUTOR_EMBED_URL`                    | Optional OpenAI-compatible `/v1/embeddings` URL. Tool search then also ranks by similarity, with tool vectors kept in the database and filled in the background.                            |
 | `EXECUTOR_EMBED_TIMEOUT_MS`             | A search whose query embedding takes longer ranks by words alone; defaults to `1500`.                                                                                                       |
 | `EXECUTOR_EMBED_KEYWORD_WEIGHT`         | Share of the word ranking in the fused tool search ranking, `0` to `1`; defaults to `0`.                                                                                                    |
+| `EXECUTOR_SEARCH_EXCLUDE_APPS`          | Comma-separated app slugs that tool searches without a namespace leave out.                                                                                                                 |
 
 ### Key storage
 

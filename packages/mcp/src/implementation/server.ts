@@ -32,7 +32,13 @@ import {
 } from "../contracts/execute.ts";
 import { makeExecutions } from "./executions.ts";
 import { executeNative } from "./native-elicitation.ts";
-import { callTools, describeCatalog, executeProgram, searchCatalog } from "./execute.ts";
+import {
+  callTools,
+  describeCatalog,
+  executeProgram,
+  SearchExcludedApps,
+  searchCatalog,
+} from "./execute.ts";
 import { decodeSkillsInput, skills } from "./skills.ts";
 import { skillCatalog } from "./skill-catalog.ts";
 import { eventsHandler } from "./events.ts";
@@ -199,6 +205,7 @@ const withLink = (
         .url({ sessionId, requestId: result.requestId })
         .pipe(Effect.map((approvalUrl) => ({ ...result, approvalUrl })))
     : Effect.succeed(result);
+
 
 export const makeMcp = (options: McpOptions) =>
   Effect.gen(function* () {
@@ -541,7 +548,8 @@ export const makeMcp = (options: McpOptions) =>
       native = yield* onFirstUse("native"),
       browser = yield* onFirstUse("browser"),
       automatic = yield* onFirstUse("automatic");
-    const http = Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+    const http = 
+        Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
       const url = new URL(request.url, "http://mcp.internal");
       const partition = options.partition;
       return toolModeOf.pipe(
@@ -571,6 +579,7 @@ export const makeMcp = (options: McpOptions) =>
           HttpServerRequest.HttpServerRequest,
           request.modify({ url: `/mcp${url.search}` }),
         ),
+        Effect.provideService(SearchExcludedApps, options.searchExcludedApps ?? []),
       );
     }).pipe(Effect.map(withSseHeartbeat));
     const approvals: BrowserApprovals = {

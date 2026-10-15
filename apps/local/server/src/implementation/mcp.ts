@@ -59,7 +59,7 @@ import {
 import { withRequestLookups } from "@executor-js/apps-host/portable";
 import { localAppsHostCalls } from "./apps-host.ts";
 import { SqlClient } from "effect/sql";
-import { Context, Effect, Schema } from "effect";
+import { Config, Context, Effect, Schema } from "effect";
 import { HttpServerResponse } from "effect/http";
 
 const LoggedMcpCall = Context.Reference<boolean>("local/LoggedMcpCall", {
@@ -379,6 +379,13 @@ export const localMcp = (
       instructions: executorIntro,
       limits,
       annotateSkillRead,
+      // Comma-separated app slugs that searches without a namespace leave out.
+      searchExcludedApps: (yield* Config.String("EXECUTOR_SEARCH_EXCLUDE_APPS").pipe(
+        Config.withDefault(""),
+      ))
+        .split(",")
+        .map((slug) => slug.trim())
+        .filter((slug) => slug !== ""),
     });
     const usage = yield* localUsageLog;
     const authorized = (

@@ -30,7 +30,17 @@ import {
   type ToolSearchScope,
   type ToolSearchTarget,
 } from "@executor-js/sdk/core";
-import { Clock, Deferred, Duration, Effect, Exit, Option, Schema, Semaphore } from "effect";
+import {
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Option,
+  Schema,
+  Semaphore,
+} from "effect";
 import {
   diagnostic,
   diagnosticSummary,
@@ -575,6 +585,18 @@ type Lost = (targets: ReadonlyArray<SearchTarget>) => Effect.Effect<void>;
 
 type Found = { readonly target: SearchTarget; readonly path: string };
 
+/**
+ * Ranked tools for one search. The backend ranks the rows of every target the namespace reaches,
+ * so no listing is loaded to search. A query that is a tool's exact path, or its tool expression,
+ * returns only that tool; a query without words lists every tool in target and name order.
+ */
+/** The slugs of apps that searches without a namespace leave out; see `McpOptions`. */
+export const SearchExcludedApps = Context.Reference<ReadonlyArray<string>>(
+  "@executor-js/mcp/SearchExcludedApps",
+  { defaultValue: () => [] },
+);
+
+
 const rank = <E extends Error>(
   searchable: Searchable<E>,
   lost: Lost,
@@ -589,13 +611,16 @@ const rank = <E extends Error>(
   Effect.gen(function* () {
     const namespace = input.namespace === undefined ? "" : canonical(input.namespace);
     const { offset, limit } = input;
+    const excluded = namespace === "" ? yield* SearchExcludedApps : [];
     const targets = (yield* searchable(namespace === "" ? "all" : [namespace])).flatMap(
       (target): ReadonlyArray<{ target: SearchTarget; below: string | undefined }> =>
-        namespace === "" || within(target.path, namespace)
-          ? [{ target, below: undefined }]
-          : within(namespace, target.path)
-            ? [{ target, below: toolName(namespace.slice(target.path.length + 1)) }]
-            : [],
+        excluded.includes(target.slug)
+          ? []
+          : namespace === "" || within(target.path, namespace)
+            ? [{ target, below: undefined }]
+            : within(namespace, target.path)
+              ? [{ target, below: toolName(namespace.slice(target.path.length + 1)) }]
+              : [],
     );
     const searched = (
       scope: (target: SearchTarget) => ReadonlyArray<ToolSearchScope>,

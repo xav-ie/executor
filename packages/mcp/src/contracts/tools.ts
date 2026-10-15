@@ -59,4 +59,9 @@ export interface McpOptions {
   readonly maxSessions?: number;
   readonly interactions?: InteractionRecords;
   readonly partition?: Effect.Effect<string>;
+  /**
+   * Slugs of apps that searches without a namespace leave out, such as apps that only re-export
+   * other apps' tools. A search in one of their namespaces still finds their tools.
+   */
+  readonly searchExcludedApps?: ReadonlyArray<string>;
 }
