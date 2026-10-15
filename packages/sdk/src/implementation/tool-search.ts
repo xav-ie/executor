@@ -1,4 +1,4 @@
-import { Effect, JsonPointer, Schema } from "effect";
+import { Effect, JsonPointer, Option, Schema } from "effect";
 import { hostCrypto, type HostCrypto } from "./host-crypto.ts";
 import { Digest } from "effect/crypto";
 import { Hex } from "effect/encoding";
@@ -16,7 +16,9 @@ import type { ToolListing } from "./listings.ts";
 import { restoreTool, shareListing, type StoredTool } from "./listing-json.ts";
 import type { InvocationSnapshot } from "./tools.ts";
 import { scopedSelection } from "./selection.ts";
-import type { SearchToolRow, ToolSearchStore } from "./tool-search-store.ts";
+import type { SearchToolRow, ToolSearchStore, UntextedRow } from "./tool-search-store.ts";
+import type { ToolSearchEmbeddings } from "./tool-search-embeddings.ts";
+import type { BackgroundWork } from "../contracts/declarations.ts";
 
 export const words = (text: string): Array<string> =>
   text
@@ -34,7 +36,12 @@ const stem = (word: string) =>
       ? word.slice(0, -1)
       : word;
 
-const inputText = (tool: Tool): ReadonlyArray<string> => {
+const inputText = (tool: Tool): ReadonlyArray<string> =>
+  inputProperties(tool).flatMap(([name, description]) =>
+    description === undefined ? [name] : [name, description],
+  );
+
+const inputProperties = (tool: Tool): ReadonlyArray<readonly [string, string | undefined]> => {
   const input: JsonObject = Schema.is(JsonObject)(tool.inputSchema) ? tool.inputSchema : {};
   const ref = typeof input.$ref === "string" ? input.$ref : undefined;
   const reference = ref?.match(/^#\/(?:\$defs|definitions)\/([^/]+)$/)?.[1];
@@ -46,9 +53,9 @@ const inputText = (tool: Tool): ReadonlyArray<string> => {
         ? undefined
         : objectOf(definitions[JsonPointer.unescapeToken(reference)]).properties,
   );
-  return Object.entries(properties).flatMap(([name, property]) => {
+  return Object.entries(properties).map(([name, property]) => {
     const description = objectOf(property).description;
-    return typeof description === "string" ? [name, description] : [name];
+    return [name, typeof description === "string" ? description : undefined] as const;
   });
 };
 const objectOf = (value: unknown): JsonObject => (Schema.is(JsonObject)(value) ? value : {});
@@ -82,11 +89,83 @@ type ListingHead = {
   readonly at: number;
 };
 
+/**
+ * What an embeddings model reads for a tool row: its canonical path first, exactly as `search`
+ * reports it, then its purpose, as its title, description, name and input names, then where it
+ * is listed. A thousand characters stay well inside the context of small embedding models.
+ */
+const embeddingText = (row: UntextedRow) => {
+  const definitions = new Map(row.definitions);
+  const tool = restoreTool(row.tool, (position) => definitions.get(position)) ?? row.tool;
+  const root = row.routers.find((router) => router.path === "");
+  const router =
+    tool.router === undefined
+      ? undefined
+      : row.routers.find((candidate) => candidate.path === tool.router);
+  return [
+    `${row.slug}.${tool.name}`,
+    tool.title ?? "",
+    tool.description.slice(0, 600),
+    tool.name.replace(/[^\p{L}\p{N}]+/gu, " "),
+    inputProperties(tool)
+      .map(([name]) => name)
+      .join(" ")
+      .slice(0, 200),
+    [row.app, root?.title ?? "", router?.title ?? ""].filter((part) => part !== "").join(" "),
+  ]
+    .filter((part) => part.trim() !== "")
+    .join("\n")
+    .slice(0, 1_000);
+};
+
+/**
+ * Bump this when `embeddingText`'s recipe changes. It is folded into the digest a tool row's text
+ * is checked against, so every row gets untexted and re-embedded once, without a storage version
+ * bump or touching the tool rows themselves.
+ */
+const RECIPE_VERSION = "2";
+
 export const makeToolSearch = (options: {
   readonly store: ToolSearchStore;
   readonly crypto: HostCrypto;
+  /** Ranks by similarity too, for queries with words; vectors fill on `background`. */
+  readonly embeddings?: ToolSearchEmbeddings | undefined;
+  readonly background?: BackgroundWork | undefined;
 }) => {
-  const { store } = options;
+  const { store, embeddings, background } = options;
+  /** Create the texts and vectors tables once per executor, before similarity first reads them. */
+  let prepared = false;
+  const prepare = Effect.suspend(() =>
+    prepared
+      ? Effect.void
+      : store.prepareVectors.pipe(Effect.tap(Effect.sync(() => void (prepared = true)))),
+  );
+  /**
+   * Give tool rows their embedding texts, then embed the texts without a vector, on the
+   * executor's lifetime. Writes never make texts, so a listing kept from before the model was
+   * configured, or written by a server without one, gets them here too.
+   */
+  const fill = (throttled: boolean) =>
+    embeddings === undefined || background === undefined
+      ? Effect.void
+      : embeddings.fill(
+          background,
+          throttled,
+          Effect.gen(function* () {
+            yield* prepare;
+            let texted = 0;
+            for (;;) {
+              const untexted = yield* store.untexted(RECIPE_VERSION, 256);
+              if (untexted.length === 0) break;
+              yield* store.saveTexts(
+                RECIPE_VERSION,
+                untexted.map((row) => ({ id: row.id, text: embeddingText(row) })),
+              );
+              texted += untexted.length;
+            }
+            yield* embeddings.embedPending(store, RECIPE_VERSION, texted > 0);
+          }),
+        );
   const digest = (text: string) =>
     options.crypto.digest.digest(Digest.sha256, encoder.encode(text)).pipe(Effect.map(Hex.encode));
   const target = (accounts: AppAccounts) => {
@@ -114,6 +193,7 @@ export const makeToolSearch = (options: {
         ].join("\n"),
       );
       yield* store.write({ ...head, digest: digested, routers: listing.routers }, content);
+      yield* fill(false);
     }).pipe(
       Effect.withSpan("sdk.tools.search.write", {
         attributes: { "executor.app.id": head.app, "executor.tools": listing.items.length },
@@ -227,11 +307,27 @@ export const makeToolSearch = (options: {
               }),
             ),
         );
+        const query =
+          embeddings === undefined || terms.length === 0 || embeddings.keywordWeight === 1
+            ? Option.none()
+            : yield* prepare.pipe(
+                Effect.andThen(embeddings.query(input.query)),
+                Effect.orElseSucceed(() => Option.none()),
+              );
+        if (Option.isSome(query)) yield* fill(true);
         const ranked = yield* store.page({
           terms,
           targets,
           offset: input.offset,
           limit: input.limit,
+          similar: Option.match(query, {
+            onNone: () => undefined,
+            onSome: (found) => ({
+              ...found,
+              keywordWeight: embeddings?.keywordWeight ?? 1,
+              recipeVersion: RECIPE_VERSION,
+            }),
+          }),
         });
         const definitions = new Map(
           ranked.definitions.map(([listing, position, definition]) => [

@@ -34,6 +34,7 @@ import { makeOAuth } from "./oauth.ts";
 import { makeDeclarationCache, makeDeclarations } from "./declarations.ts";
 import { makeListings } from "./listings.ts";
 import { makeToolSearch } from "./tool-search.ts";
+import { makeToolSearchEmbeddings } from "./tool-search-embeddings.ts";
 import { makeEvents } from "./events.ts";
 import { AppEventSink, RuntimeProtocolFailed, type Runtime } from "../contracts/runtime.ts";
 
@@ -136,7 +137,15 @@ export const createExecutor = (
       workflows: { list: workflows.definitions },
       workflowRuns: workflows.runs,
     };
-    const search = makeToolSearch({ store: options.database.toolSearch, crypto });
+    const search = makeToolSearch({
+      store: options.database.toolSearch,
+      crypto,
+      embeddings:
+        options.toolSearchEmbeddings === undefined
+          ? undefined
+          : makeToolSearchEmbeddings(options.toolSearchEmbeddings),
+      background: options.background,
+    });
     const tools = makeTools(
       options.database,
       oauth,

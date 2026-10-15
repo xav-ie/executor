@@ -71,6 +71,9 @@ are resolved from the process working directory. `bun run with:local …` loads
 | `EXECUTOR_EVALUATION_MEMORY_MB`         | Memory for kept tool lists and app declarations; defaults to `256`.                                                                                                                         |
 | `EXECUTOR_APP_WORKERS`                  | Most app and data Workers kept loaded; defaults to `64`. Idle ones above it unload and reload on their next call. An app with a database runs its calls in a data Worker, which counts too. |
 | `EXECUTOR_APP_WORKER_IDLE_SECONDS`      | Unload an app or data Worker not called for this long, even below `EXECUTOR_APP_WORKERS`; `0` turns this off. Defaults to `300`.                                                            |
+| `EXECUTOR_EMBED_URL`                    | Optional OpenAI-compatible `/v1/embeddings` URL. Tool search then also ranks by similarity, with tool vectors kept in the database and filled in the background.                            |
+| `EXECUTOR_EMBED_TIMEOUT_MS`             | A search whose query embedding takes longer ranks by words alone; defaults to `1500`.                                                                                                       |
+| `EXECUTOR_EMBED_KEYWORD_WEIGHT`         | Share of the word ranking in the fused tool search ranking, `0` to `1`; defaults to `0`.                                                                                                    |
 
 ### Key storage
 

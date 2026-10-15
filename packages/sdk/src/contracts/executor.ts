@@ -339,6 +339,18 @@ export interface ExecutorInputs {
    * of them together; 5 minutes by default. Only a test host shortens it.
    */
   readonly ownerRevocationBudget?: Duration.Input;
+  /**
+   * An OpenAI-compatible embeddings endpoint that tool search also ranks by similarity with,
+   * fused with its word ranking; `keywordWeight` (0 to 1, 0 by default) is the word ranking's
+   * share. Tool vectors are kept in the database and filled on `background`. A query embedding
+   * that fails or takes longer than `timeoutMs` (1500 by default) ranks by words alone.
+   */
+  readonly toolSearchEmbeddings?: {
+    readonly url: string;
+    readonly timeoutMs?: number | undefined;
+    readonly keywordWeight?: number | undefined;
+    readonly httpClient: import("effect/http").HttpClient.HttpClient;
+  };
 }
 
 /** A hex-encoded 256-bit key encrypts saved credentials with AES-GCM; a custom store replaces that. */

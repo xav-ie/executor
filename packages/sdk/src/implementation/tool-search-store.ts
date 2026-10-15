@@ -54,6 +54,17 @@ const KeptOf = Schema.Struct({
   target: Schema.NullOr(Schema.String),
 });
 const Listed = Schema.Struct({ listing: Schema.String });
+const Pending = Schema.Struct({ text: Schema.String });
+/** A tool row without an embedding text, with what its text is made of. */
+const Untexted = Schema.Struct({
+  id: Schema.String,
+  app: Schema.String,
+  slug: Schema.String,
+  routers: Schema.Array(ToolRouter),
+  tool: StoredTool,
+  definitions: Schema.Array(Schema.Tuple([Schema.Int, Json])),
+});
+export type UntextedRow = typeof Untexted.Type;
 const Ranked = Schema.Struct({
   total: Schema.Int,
   missing: Schema.Array(Schema.Int),
@@ -76,6 +87,8 @@ const batchChars = 1_000_000;
 export const supersededRetentionMillis = 60 * 60_000;
 
 const BM25 = { k1: 1.2, b: 0.75 } as const;
+/** Reciprocal rank fusion's constant, and how many tools rank by similarity alone. */
+const RRF = { k: 60, similar: 50 } as const;
 
 export const makeToolSearchStore = (sql: SqlClient.SqlClient) => {
   const failed = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -293,11 +306,116 @@ export const makeToolSearchStore = (sql: SqlClient.SqlClient) => {
         );
         yield* supersede(row, now);
       }).pipe(sql.withTransaction, failed),
+    /**
+     * Tool rows of current listings that have no embedding text of this recipe, at most `limit`
+     * of them, with their app's name and slug, their listing's routers and the definitions their
+     * schemas name. `recipeVersion` is folded into the source a row's text is checked against, so
+     * bumping it makes every row untexted again without touching the tool rows themselves.
+     */
+    untexted: (recipeVersion: string, limit: number) =>
+      sql`select s.id, a.name as app, a.slug as slug, l.routers, s.tool,
+          coalesce((select json_agg(json_build_array(d.position, d.definition))
+            from executor_tool_search_definitions d
+            where d.id in (
+              select s.listing || ':' || p.position
+              from json_array_elements_text(s.definitions) as p(position))), '[]'::json)
+            as definitions
+        from executor_tool_search s
+        join executor_tool_search_listings l on l.listing = s.listing
+        join executor_apps a on a.id = l.app
+        where l.superseded is null and l.target is not null and not exists (
+          select 1 from executor_tool_search_texts x
+          where x.id = s.id
+            and x.source = sha256(convert_to(s.tool::text || ${recipeVersion}::text, 'UTF8')))
+        limit ${limit}`.pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Untexted))),
+        failed,
+      ),
+    /**
+     * Keep the embedding texts of tool rows, each with the digest of the tool and recipe version
+     * it was made from, so a row rewritten with another tool, or made again under a new recipe
+     * version, has none until it is made again. Rows removed meanwhile are skipped.
+     */
+    saveTexts: (
+      recipeVersion: string,
+      texts: ReadonlyArray<{ readonly id: string; readonly text: string }>,
+    ) =>
+      sql`insert into executor_tool_search_texts (id, source, digest, text)
+        select s.id, sha256(convert_to(s.tool::text || ${recipeVersion}::text, 'UTF8')),
+          sha256(convert_to(v.text, 'UTF8')), v.text
+        from json_to_recordset(${JSON.stringify(texts)}::json) as v(id text, text text)
+        join executor_tool_search s on s.id = v.id
+        on conflict (id) do update
+          set source = excluded.source, digest = excluded.digest, text = excluded.text`.pipe(
+        Effect.asVoid,
+        failed,
+      ),
+    /** Texts of tool rows that have no vector of the model yet, at most `limit` of them. */
+    pendingTexts: (model: string, limit: number) =>
+      sql`select distinct x.text from executor_tool_search_texts x
+        where not exists (
+          select 1 from executor_tool_search_vectors v
+          where v.model = ${model} and v.digest = x.digest)
+        limit ${limit}`.pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(Schema.Array(Pending))),
+        Effect.map((rows) => rows.map((row) => row.text)),
+        failed,
+      ),
+    /** Keep the unit vectors of these texts; a vector kept meanwhile stays. */
+    saveVectors: (
+      model: string,
+      vectors: ReadonlyArray<{ readonly text: string; readonly embedding: ReadonlyArray<number> }>,
+    ) =>
+      sql`insert into executor_tool_search_vectors (model, digest, embedding)
+        select ${model}, sha256(convert_to(v.text, 'UTF8')), v.embedding
+        from json_to_recordset(${JSON.stringify(vectors)}::json) as v(text text, embedding real[])
+        on conflict do nothing`.pipe(Effect.asVoid, failed),
+    /**
+     * Delete texts of rows that are gone, hold another tool, or were made under another recipe
+     * version, then vectors of other models and those no text has any more.
+     */
+    pruneVectors: (recipeVersion: string, model: string) =>
+      Effect.gen(function* () {
+        yield* sql`delete from executor_tool_search_texts x where not exists (
+          select 1 from executor_tool_search s
+          where s.id = x.id
+            and sha256(convert_to(s.tool::text || ${recipeVersion}::text, 'UTF8')) = x.source)`;
+        yield* sql`delete from executor_tool_search_vectors v
+          where v.model <> ${model} or not exists (
+            select 1 from executor_tool_search_texts x where x.digest = v.digest)`;
+      }).pipe(failed),
+    /**
+     * Create the tables tool search keeps its texts and vectors in, unless they exist. They are
+     * derived data outside the versioned schema: an executor without embeddings never creates
+     * them, and a server that does not know them leaves them alone. `real[]` needs no extension.
+     */
+    prepareVectors: Effect.gen(function* () {
+      yield* sql`create table if not exists executor_tool_search_texts (
+        id varchar(80) primary key, source bytea not null, digest bytea not null,
+        text text not null)`;
+      yield* sql`create table if not exists executor_tool_search_vectors (
+        model text not null, digest bytea not null, embedding real[] not null,
+        primary key (model, digest))`;
+    }).pipe(failed),
+    /**
+     * With a query vector, items rank by weighted reciprocal rank fusion of their BM25 rank and
+     * their rank by cosine similarity, each the best of their rows. An item without a vector yet
+     * takes its BM25 rank for both, and items that match no term rank only among the 50 most
+     * similar.
+     */
     page: (input: {
       readonly targets: ReadonlyArray<RankedTarget>;
       readonly terms: ReadonlyArray<string>;
       readonly offset: number;
       readonly limit: number;
+      readonly similar?:
+        | {
+            readonly model: string;
+            readonly vector: ReadonlyArray<number>;
+            readonly keywordWeight: number;
+            readonly recipeVersion: string;
+          }
+        | undefined;
     }) =>
       Effect.gen(function* () {
         if (input.targets.length === 0)
@@ -339,6 +457,49 @@ export const makeToolSearchStore = (sql: SqlClient.SqlClient) => {
                       + ${BM25.b}::float8 * hits.length / stats.avgdl)))::float8 as score
                 from hits join df using (term) cross join stats
                 group by hits.ordinal, hits.id, hits.name, hits.signature)`;
+        const { similar } = input;
+        const best =
+          similar === undefined || input.terms.length === 0
+            ? sql`best as (
+              select scope.app, scored.name, scored.signature, max(scored.score) as score
+              from scored join scope using (ordinal, id)
+              group by scope.app, scored.name, scored.signature)`
+            : // Each distinct vector's cosine is computed once, however many rows share it.
+              sql`digests as materialized (
+              select distinct scope.id, x.digest
+              from scope
+              join executor_tool_search s on s.id = scope.id
+              join executor_tool_search_texts x
+                on x.id = s.id
+                and x.source = sha256(convert_to(s.tool::text || ${similar.recipeVersion}::text, 'UTF8'))),
+            cosines as materialized (
+              select v.digest,
+                (select sum(a * b) from unnest(v.embedding, q.vector) as x(a, b))::float8 as score
+              from executor_tool_search_vectors v
+              cross join (select ${`{${similar.vector.join(",")}}`}::real[] as vector) q
+              where v.model = ${similar.model} and cardinality(v.embedding) = cardinality(q.vector)
+                and v.digest in (select digest from digests)),
+            nearest as (select digests.id, cosines.score from digests join cosines using (digest)),
+            items as (
+              select scope.app, scope.name, scope.signature, max(scored.score) as bm25,
+                max(nearest.score) as cosine
+              from scope
+              left join scored using (ordinal, id)
+              left join nearest using (id)
+              group by scope.app, scope.name, scope.signature),
+            ranks as (
+              select *, rank() over (order by bm25 desc nulls last) as bm25_rank,
+                rank() over (order by cosine desc nulls last) as cosine_rank
+              from items),
+            best as (
+              select app, name, signature,
+                (case when bm25 is null then 0
+                  else ${similar.keywordWeight}::float8 / (${RRF.k} + bm25_rank) end
+                + ${1 - similar.keywordWeight}::float8
+                  / (${RRF.k} + case when cosine is null then bm25_rank else cosine_rank end)
+                )::float8 as score
+              from ranks
+              where bm25 is not null or (cosine is not null and cosine_rank <= ${RRF.similar}))`;
         const [page] =
           yield* sql`with t(ordinal, listing, app, target, labels, length) as (values ${values}),
           present as (
@@ -352,10 +513,7 @@ export const makeToolSearchStore = (sql: SqlClient.SqlClient) => {
             join executor_tool_search s on s.listing = t.listing
             where ${permitted}),
           ${scored},
-          best as (
-            select scope.app, scored.name, scored.signature, max(scored.score) as score
-            from scored join scope using (ordinal, id)
-            group by scope.app, scored.name, scored.signature),
+          ${best},
           merged as (
             select (array_agg(scope.id order by scope.ordinal, scope.id))[1] as id,
               min(scope.ordinal) as target, best.name, best.score,

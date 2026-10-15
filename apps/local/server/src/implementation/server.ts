@@ -76,7 +76,13 @@ import {
   Scope,
   Stream,
 } from "effect";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 import { recordRequestRejections, requestTiming } from "@executor-js/telemetry/http";
 import { safeHttpClient } from "@executor-js/utils/safe-fetch";
 import type { HostEgress } from "@executor-js/utils/url-policy";
@@ -270,55 +276,73 @@ export const localApi = (
       const { runtime, workflows, declarations } = booted.runtime;
       const oauth = booted.oauth;
       const analytics = booted.analytics;
+      const embedUrl = yield* Config.String("EXECUTOR_EMBED_URL").pipe(Config.option);
+      const embedTimeout = yield* Config.Number("EXECUTOR_EMBED_TIMEOUT_MS").pipe(Config.option);
+      const embedWeight = yield* Config.Number("EXECUTOR_EMBED_KEYWORD_WEIGHT").pipe(Config.option);
+      // The operator names the embeddings endpoint, often on this machine, so the URL policy
+      // that guards app egress does not apply to it.
+      const embedClient = yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer));
       const executor = yield* createExecutor({
-        database: storage,
-        secret: config.encryptionKey,
-        origin: config.webhookOrigin ?? config.browserOrigin ?? `http://localhost:${config.port}`,
-        git: repositories,
-        markdown: markdownRefusals,
-        hooks: {
-          ...localResourceLifecycle(Deferred.await(ready), sql),
-          ...(localAccounts === undefined ? {} : { newFormatAccounts: localAccounts.links }),
+    database: storage,
+    secret: config.encryptionKey,
+    origin: config.webhookOrigin ?? config.browserOrigin ?? `http://localhost:${config.port}`,
+    git: repositories,
+    markdown: markdownRefusals,
+    hooks: {
+      ...localResourceLifecycle(Deferred.await(ready), sql),
+      ...(localAccounts === undefined ? {} : { newFormatAccounts: localAccounts.links }),
+    },
+    blobs,
+    runtime,
+    workflows,
+    registry,
+    cache: {
+      memory: makeDeclarationCache(evaluation.limits),
+      durable: declarations,
+      toolListings: evaluation.toolListings,
+    },
+    background: (work) => Effect.forkIn(work, server).pipe(Effect.as(true)),
+    // Opt-in similarity ranking for tool search, fused with its word ranking.
+    ...Option.match(embedUrl, {
+      onNone: () => ({}),
+      onSome: (url) => ({
+        toolSearchEmbeddings: {
+          url,
+          timeoutMs: Option.getOrUndefined(embedTimeout),
+          keywordWeight: Option.getOrUndefined(embedWeight),
+          httpClient: embedClient,
         },
-        blobs,
-        runtime,
-        workflows,
-        registry,
-        cache: {
-          memory: makeDeclarationCache(evaluation.limits),
-          durable: declarations,
-          toolListings: evaluation.toolListings,
-        },
-        background: (work) => Effect.forkIn(work, server).pipe(Effect.as(true)),
-        events: {
-          sender: httpEventSender(egress),
-          authorize: localEventAuthority(Deferred.await(grants)),
-          allowInsecureCallbacks: config.urlPolicy.allowLoopbackHttp,
-          ...(appsPlatform ? { newFormatDeclared: newFormatDeclared(sql) } : {}),
-        },
-        oauth: {
-          httpClient,
-          clientName: "Executor Local",
-          urlPolicy: config.urlPolicy,
-          ...(config.oauthClientMetadataUrl === undefined
-            ? {}
-            : { clientMetadataUrl: config.oauthClientMetadataUrl }),
-        },
-      }).pipe(
-        startupPhase("sdk"),
-        Effect.flatMap((built) =>
-          localAccounts === undefined
-            ? Effect.succeed(refusingNewFormat(built, appsHostHolds(sql)))
-            : withLocalAppsHost(
-                sql,
-                storage,
-                directory,
-                config,
-                localAccounts,
-                repositories.blob,
-              )(built),
-        ),
-      );
+      }),
+    }),
+    events: {
+      sender: httpEventSender(egress),
+      authorize: localEventAuthority(Deferred.await(grants)),
+      allowInsecureCallbacks: config.urlPolicy.allowLoopbackHttp,
+      ...(appsPlatform ? { newFormatDeclared: newFormatDeclared(sql) } : {}),
+    },
+    oauth: {
+      httpClient,
+      clientName: "Executor Local",
+      urlPolicy: config.urlPolicy,
+      ...(config.oauthClientMetadataUrl === undefined
+        ? {}
+        : { clientMetadataUrl: config.oauthClientMetadataUrl }),
+    },
+    }).pipe(
+    startupPhase("sdk"),
+    Effect.flatMap((built) =>
+      localAccounts === undefined
+        ? Effect.succeed(refusingNewFormat(built, appsHostHolds(sql)))
+        : withLocalAppsHost(
+            sql,
+            storage,
+            directory,
+            config,
+            localAccounts,
+            repositories.blob,
+          )(built),
+    ),
+    );
       yield* Deferred.succeed(ready, executor);
       const observed = (source: "mcp" | "api" | "dashboard" | "app_ui") =>
         observeLocalExecutor(executor, analytics, source);
