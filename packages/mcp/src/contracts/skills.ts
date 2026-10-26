@@ -11,7 +11,7 @@ import {
 import { type JsonSchema, Schema } from "effect";
 import { Tool as McpTool } from "effect/ai";
 import { RecordedMessage } from "@executor-js/utils/recorded-message";
-import { UnavailableApp } from "./execute.ts";
+import { UnavailableApps } from "./execute.ts";
 
 const needs = {
   name: ["app"],
@@ -80,7 +80,7 @@ export const SkillDocument = AppSkillDocument;
 export const SkillsResult = Schema.Union([
   Schema.Struct({
     skills: Schema.Array(SkillSummary),
-    unavailableApps: Schema.optionalKey(Schema.Array(UnavailableApp)),
+    unavailableApps: UnavailableApps,
   }),
   SkillDocument,
 ]);

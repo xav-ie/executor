@@ -1,5 +1,5 @@
 import { CodeMode } from "@opencode-ai/codemode";
-import { Schema } from "effect";
+import { Option, Schema, SchemaGetter } from "effect";
 import { HttpServerRequest } from "effect/http";
 import { McpSchema, McpServer, Tool as McpTool } from "effect/ai";
 import { executionResultContent } from "./media.ts";
@@ -199,6 +199,12 @@ export const UnavailableApp = Schema.Struct({
   reason: Schema.String,
   router: Schema.optionalKey(Schema.String),
 });
+export const UnavailableApps = Schema.optionalKey(Schema.Array(UnavailableApp)).pipe(
+  Schema.decodeTo(Schema.optionalKey(Schema.Array(UnavailableApp)), {
+    decode: SchemaGetter.passthrough(),
+    encode: SchemaGetter.transformOptional(Option.filter((apps) => apps.length > 0)),
+  }),
+);
 export const McpToolCall = Schema.Struct({
   name: Schema.String,
   outcome: Schema.Literals(["success", "failure", "interrupted", "awaiting-approval"]),
@@ -240,7 +246,7 @@ export const ExecuteResult = Schema.Struct({
       toolCalls: Schema.Array(McpToolCall),
     }),
   ]),
-  unavailableApps: Schema.Array(UnavailableApp),
+  unavailableApps: UnavailableApps,
 });
 export const ExecutionOutcome = Schema.Union([
   Schema.Struct({ status: Schema.Literal("completed"), ...ExecuteResult.fields }),
@@ -414,7 +420,7 @@ export const NativeExecuteTool = McpTool.make("execute", {
 
 export const SearchToolResult = Schema.Struct({
   ...SearchResult.fields,
-  unavailableApps: Schema.Array(UnavailableApp),
+  unavailableApps: UnavailableApps,
 });
 export const SearchTool = McpTool.make("search", {
   description:
