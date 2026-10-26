@@ -20,8 +20,8 @@ This is the Executor app's `executor` skill. Read its other skills with
 `search({ query: "..." })` returns each tool's exact `path`, such as
 `tools.<slug>.<tool>`, and input type; `describe({ paths })` returns full
 signatures. Never guess argument names. For a few independent calls, use
-`call({ calls: { path, input } })`; an array of calls runs concurrently. Each
-result has `ok` and its `value` or `error`.
+`call({ calls: { path, input } })`, which returns the tool's result; an array
+runs concurrently, each result with its `path`, `ok`, `value` or `error`.
 
 Write a JavaScript program for `execute` when one call's result feeds another,
 or a large result should be filtered before it reaches you. Inside it, the same

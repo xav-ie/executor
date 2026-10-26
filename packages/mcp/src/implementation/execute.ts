@@ -2388,6 +2388,22 @@ const callFailure = (
   ...callLog(reference),
 });
 
+/**
+ * A direct call's value as the agent reads it. An MCP tool's structured content stands in for
+ * the text copy of the same data; an error, or content beyond text, keeps the whole result.
+ * Programs still receive the whole result.
+ */
+const isStructuredText = Schema.is(
+  Schema.Struct({
+    content: Schema.Array(Schema.Struct({ type: Schema.Literal("text") })),
+    structuredContent: Schema.Json,
+    isError: Schema.optionalKey(Schema.Literal(false)),
+  }),
+);
+const presented = (value: typeof Schema.Json.Type): typeof Schema.Json.Type =>
+  isStructuredText(value) ? value.structuredContent : value;
+
+
 export function callTools(input: typeof CallInput.Type): Program {
   return (backend, limits, deadline, progress) =>
     Effect.suspend(() => {
@@ -2702,7 +2718,7 @@ export function callTools(input: typeof CallInput.Type): Program {
                       Effect.as<CallOutcome>({
                         path: name,
                         ok: true,
-                        value,
+                        value: presented(value),
                         ...(progress.calls[index]?.toolError === true
                           ? callLog(progress.calls[index]?.reference)
                           : {}),
@@ -2740,10 +2756,12 @@ export function callTools(input: typeof CallInput.Type): Program {
           "executor.call.count": requests.length,
           "executor.outcome": "completed",
         });
+        // A single call that succeeded is just its value; a batch keeps each path beside its value.
+        const only = outcomes.value[0];
         return {
           execution: {
             ok: true as const,
-            value: single ? (outcomes.value[0] ?? null) : outcomes.value,
+            value: single ? (only?.ok === true ? only.value : (only ?? null)) : outcomes.value,
             toolCalls: reportedCalls(progress),
           },
           unavailableApps: discovered.unavailableApps(),

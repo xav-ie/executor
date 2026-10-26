@@ -212,6 +212,17 @@ export const McpToolCall = Schema.Struct({
   reference: Schema.optionalKey(ToolCallReference),
 });
 export type McpToolCall = typeof McpToolCall.Type;
+/** A completed program's calls, sent only when one did not succeed; decoding restores an empty list. */
+const CompletedToolCalls = Schema.optionalKey(Schema.Array(McpToolCall)).pipe(
+  Schema.decodeTo(Schema.Array(McpToolCall), {
+    decode: SchemaGetter.transformOptional((calls) =>
+      Option.some(Option.getOrElse(calls, () => [])),
+    ),
+    encode: SchemaGetter.transformOptional(
+      Option.filter((calls) => calls.some((call) => call.outcome !== "success")),
+    ),
+  }),
+);
 export const McpFailurePhase = Schema.Literals(["evaluate", "discover", "call"]);
 export type McpFailurePhase = typeof McpFailurePhase.Type;
 export const FailureReference = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/u));
@@ -231,7 +242,7 @@ export const ExecuteResult = Schema.Struct({
     Schema.Struct({
       ...CodeMode.Success.fields,
       value: TrustedJson,
-      toolCalls: Schema.Array(McpToolCall),
+      toolCalls: CompletedToolCalls,
     }),
     Schema.Struct({
       ...CodeMode.Failure.fields,
@@ -442,7 +453,7 @@ export const DescribeTool = McpTool.make("describe", {
   .annotate(McpTool.Destructive, false);
 
 export const callDescription =
-  "Call Executor app tools directly by exact path from search. Pass one {path, input} as calls, or an array of independent calls to run them concurrently; results come back in the same order, each with ok and its value or error. Use execute instead when one call's output feeds another, or to filter a large result before it reaches you. Never ask the user for secrets in chat; accounts connect through Executor's secure links.";
+  "Call Executor app tools directly by exact path from search. Pass one {path, input} as calls to get its result, or an array of independent calls to run them concurrently; an array's results come back in the same order, each with path, ok and its value or error. A tool's structured content replaces its text copy. Use execute instead when one call's output feeds another, or to filter a large result before it reaches you. Never ask the user for secrets in chat; accounts connect through Executor's secure links.";
 export const CallTool = McpTool.make("call", {
   description: `${callDescription} If approval-required or input-required is returned, show it to the user and call resume with their answer; never repeat the call to continue it.`,
   dependencies: [HttpServerRequest.HttpServerRequest],
